@@ -1,0 +1,16 @@
+2026/05/23-17:53:35.524 5bbc Reusing MANIFEST C:\Users\Ivan\AppData\Local\Temp\flutter_tools.6340d649\flutter_tools_chrome_device.ce160bf7\Default\Local Storage\leveldb/MANIFEST-000001
+2026/05/23-17:53:35.529 5bbc Recovering log #57
+2026/05/23-17:53:35.531 5bbc Reusing old log C:\Users\Ivan\AppData\Local\Temp\flutter_tools.6340d649\flutter_tools_chrome_device.ce160bf7\Default\Local Storage\leveldb/000057.log 
+2026/05/23-17:53:35.532 5bbc Delete type=0 #3
+2026/05/23-17:53:35.532 5bbc Delete type=0 #4
+2026/05/23-17:53:35.532 5bbc Delete type=2 #17
+2026/05/23-17:53:35.532 5bbc Delete type=0 #18
+2026/05/23-17:53:35.532 5bbc Delete type=2 #19
+2026/05/23-17:53:35.532 5bbc Delete type=0 #25
+2026/05/23-17:53:35.532 5bbc Delete type=2 #27
+2026/05/23-17:53:35.532 5bbc Delete type=0 #28
+2026/05/23-17:53:35.532 5bbc Delete type=2 #29
+2026/05/23-17:53:35.532 5bbc Delete type=0 #52
+2026/05/23-19:56:56.753 3424 Level-0 table #60: started
+2026/05/23-19:56:56.761 3424 Level-0 table #60: 64831 bytes OK
+2026/05/23-19:56:56.764 3424 Delete type=0 #57
