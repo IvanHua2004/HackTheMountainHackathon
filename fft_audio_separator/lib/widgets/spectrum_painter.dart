@@ -6,8 +6,10 @@ import '../models/frequency_band.dart';
 class SpectrumPainter extends CustomPainter {
   final Float64List? magnitudes;
   final int sampleRate;
+  final List<FrequencyBand> bands;
 
-  const SpectrumPainter({this.magnitudes, required this.sampleRate});
+  const SpectrumPainter(
+      {this.magnitudes, required this.sampleRate, this.bands = kBands});
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -47,7 +49,7 @@ class SpectrumPainter extends CustomPainter {
         .fold<double>(0.0, (prev, m) => max(prev, m))
         .clamp(1e-9, double.infinity);
 
-    for (final band in kBands) {
+    for (final band in bands) {
       final x0 = ((log(band.loHz) / ln10 - logMin) / logRange * size.width)
           .clamp(0.0, size.width);
       final x1 = ((log(band.hiHz) / ln10 - logMin) / logRange * size.width)

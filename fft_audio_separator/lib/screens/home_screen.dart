@@ -1,15 +1,48 @@
 import 'dart:io';
 import 'dart:math';
+import 'dart:typed_data';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:file_picker/file_picker.dart';
+import 'package:ffmpeg_kit_flutter_audio/ffmpeg_kit.dart';
+import 'package:ffmpeg_kit_flutter_audio/return_code.dart';
+import 'package:path_provider/path_provider.dart';
 import '../models/frequency_band.dart';
 import '../services/fft_processor.dart';
 import '../widgets/band_card.dart';
 import '../widgets/spectrum_painter.dart';
+import '../widgets/processing_overlay.dart';
+import 'package:just_audio/just_audio.dart';
 
 // Web only: dart:html for browser download
+// Web only: dart:html for browser download
 import 'dart:html' as html;
+
+class SavedSong {
+  final String id;
+  final String name;
+  final String? filePath;
+  final Uint8List? bytes;
+  final int sampleRate;
+  final int numSamples;
+  final int numChannels;
+  final int bitsPerSample;
+  double offsetSeconds;
+
+  SavedSong({
+    required this.id,
+    required this.name,
+    this.filePath,
+    this.bytes,
+    required this.sampleRate,
+    required this.numSamples,
+    required this.numChannels,
+    required this.bitsPerSample,
+    this.offsetSeconds = 0.0,
+  });
+
+  double get durationSeconds => numSamples / sampleRate;
+}
 
 class HomeScreen extends StatefulWidget {
   const HomeScreen({super.key});
@@ -25,21 +58,34 @@ class _HomeScreenState extends State<HomeScreen> {
   int? _fileSize;
 
   bool _processing = false;
+  bool _loadingFile = false;
   double _progress = 0.0;
   String _progressLabel = '';
 
   Float64List? _spectrumMags;
+  List<Float64List>? _spectrogramFrames;
+  // Revert to using static kBands for selection/processing
 
   final Set<String> _selectedBands = {'sub', 'bass', 'mids', 'highs', 'air'};
 
   List<MapEntry<FrequencyBand, String>> _results = [];
   List<MapEntry<FrequencyBand, Uint8List>>? _resultsWeb;
-  
+
   // For merging selected bands
   final Set<String> _selectedBandsToMerge = {};
   String? _mergedFilePath;
   Uint8List? _mergedFileBytes;
   bool _merging = false;
+
+  // Session storage (in-memory for this session)
+  final List<SavedSong> _savedSongs = [];
+  final Map<String, bool> _songSelected = {};
+  // Preview player for playing original / extracted tracks
+  late final AudioPlayer _previewPlayer;
+  bool _previewPlaying = false;
+  String? _previewId;
+  // Web audio element when playing bytes on web
+  html.AudioElement? _webAudioElement;
 
   String? _error;
 
@@ -50,26 +96,79 @@ class _HomeScreenState extends State<HomeScreen> {
 
   Future<void> _pickFile() async {
     final result = await FilePicker.platform.pickFiles(
-      type: FileType.audio,
+      type: kIsWeb ? FileType.custom : FileType.audio,
+      allowedExtensions: kIsWeb ? ['wav'] : null,
       allowMultiple: false,
       withData: true,
     );
     if (result == null || result.files.isEmpty) return;
 
     final file = result.files.first;
-    final fileName = file.name;
+    String? fileName = file.name;
     final fileSize = file.size;
-    final bytes = file.bytes;
+    Uint8List? bytes = file.bytes;
     String? filePath;
 
     if (!kIsWeb) {
       filePath = file.path;
     }
 
+    setState(() {
+      _loadingFile = true;
+      _error = null;
+    });
+
+    final nameLower = fileName.toLowerCase();
+    final ext = nameLower.contains('.') ? nameLower.split('.').last : '';
+    if (ext != 'wav') {
+      if (kIsWeb) {
+        setState(() {
+          _error =
+              'Web cannot convert ${ext.toUpperCase()} automatically; please upload a WAV on web.';
+        });
+        return;
+      } else {
+        try {
+          final tmp = await getTemporaryDirectory();
+          final inPath = filePath ??
+              '${tmp.path}/input_${DateTime.now().microsecondsSinceEpoch}.$ext';
+          if (filePath == null && bytes != null) {
+            await File(inPath).writeAsBytes(bytes);
+          }
+
+          final outPath =
+              '${tmp.path}/converted_${DateTime.now().microsecondsSinceEpoch}.wav';
+          // convert audio to 16-bit PCM WAV, 44.1kHz, stereo
+          final cmd =
+              '-y -i "$inPath" -vn -acodec pcm_s16le -ar 44100 -ac 2 "$outPath"';
+          final session = await FFmpegKit.execute(cmd);
+          final rc = await session.getReturnCode();
+          if (ReturnCode.isSuccess(rc)) {
+            filePath = outPath;
+            // read bytes for web-like handling
+            bytes = await File(outPath).readAsBytes();
+            fileName = '${fileName.split('.').first}.wav';
+          } else {
+            setState(() {
+              _error = 'Conversion failed for $fileName (ffmpeg)';
+              _loadingFile = false;
+            });
+            return;
+          }
+        } catch (e) {
+          setState(() {
+            _error = 'Conversion error: $e';
+            _loadingFile = false;
+          });
+          return;
+        }
+      }
+    }
     if (kIsWeb && bytes == null) {
       setState(() {
         _error =
             'Unable to read audio data in web mode. Please use a supported platform.';
+        _loadingFile = false;
       });
       return;
     }
@@ -89,6 +188,99 @@ class _HomeScreenState extends State<HomeScreen> {
     } else if (bytes != null) {
       await _computeSpectrumFromBytes(bytes);
     }
+    setState(() {
+      _loadingFile = false;
+    });
+  }
+
+  Future<void> _saveCurrentToSession() async {
+    if (_filePath == null && _fileBytes == null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('No file selected to save')),
+      );
+      return;
+    }
+
+    try {
+      Uint8List bytes;
+      String name = _fileName ?? 'unnamed.wav';
+      if (_fileBytes != null) {
+        bytes = _fileBytes!;
+      } else if (_filePath != null) {
+        bytes = await File(_filePath!).readAsBytes();
+      } else {
+        throw Exception('No data');
+      }
+
+      final meta = _parseWavMetadata(bytes);
+
+      final song = SavedSong(
+        id: DateTime.now().microsecondsSinceEpoch.toString(),
+        name: name,
+        filePath: _filePath,
+        bytes: bytes,
+        sampleRate: meta['sampleRate'] as int,
+        numSamples: meta['numSamples'] as int,
+        numChannels: meta['numChannels'] as int,
+        bitsPerSample: meta['bitsPerSample'] as int,
+      );
+
+      setState(() {
+        _savedSongs.add(song);
+        _songSelected[song.id] = false;
+      });
+
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Saved to session: ${song.name}')),
+      );
+    } catch (e) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Save error: $e')),
+      );
+    }
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _previewPlayer = AudioPlayer();
+  }
+
+  @override
+  void dispose() {
+    _previewPlayer.dispose();
+    try {
+      _webAudioElement?.pause();
+      if (_webAudioElement?.src != null)
+        html.Url.revokeObjectUrl(_webAudioElement!.src);
+    } catch (_) {}
+    super.dispose();
+  }
+
+  Map<String, int> _parseWavMetadata(Uint8List bytes) {
+    final data = ByteData.sublistView(bytes);
+    int dataOffset = 12;
+    while (dataOffset + 8 < bytes.length) {
+      final tag =
+          String.fromCharCodes(bytes.sublist(dataOffset, dataOffset + 4));
+      final chunkSize = data.getUint32(dataOffset + 4, Endian.little);
+      if (tag == 'data') {
+        dataOffset += 8;
+        break;
+      }
+      dataOffset += 8 + chunkSize;
+    }
+    final numChannels = data.getUint16(22, Endian.little);
+    final sampleRate = data.getUint32(24, Endian.little);
+    final bitsPerSample = data.getUint16(34, Endian.little);
+    final numSamples =
+        (bytes.length - dataOffset) ~/ (numChannels * (bitsPerSample ~/ 8));
+    return {
+      'numChannels': numChannels,
+      'sampleRate': sampleRate,
+      'bitsPerSample': bitsPerSample,
+      'numSamples': numSamples,
+    };
   }
 
   Future<void> _computeSpectrum(String path) async {
@@ -114,6 +306,8 @@ class _HomeScreenState extends State<HomeScreen> {
       }
 
       final sampleRate = data.getUint32(24, Endian.little);
+
+      // Keep using static `kBands` ranges for display and processing.
       final numChannels = data.getUint16(22, Endian.little);
       final bitsPerSample = data.getUint16(34, Endian.little);
 
@@ -147,6 +341,53 @@ class _HomeScreenState extends State<HomeScreen> {
         samples[i] = s;
       }
 
+      // Compute a short spectrogram from the first few seconds (max 5s)
+      List<Float64List>? spectrogramFrames;
+      try {
+        final maxSeconds = 5;
+        final limitSamples = min(numSamples, sampleRate * maxSeconds);
+        if (limitSamples > 1024) {
+          final fullSamples = Float64List(limitSamples);
+          for (int i = 0; i < limitSamples; i++) {
+            final idx = i;
+            final bytePos =
+                dataOffset + idx * numChannels * (bitsPerSample ~/ 8);
+            double s;
+            if (bitsPerSample == 16) {
+              s = data.getInt16(bytePos, Endian.little) / 32768.0;
+            } else {
+              s = (data.getUint8(bytePos) - 128) / 128.0;
+            }
+            fullSamples[i] = s;
+          }
+
+          final frameSize = 1024;
+          final hop = 512;
+          final bins = 128;
+          final nFrames = ((limitSamples - frameSize) / hop).floor();
+          if (nFrames > 0) {
+            spectrogramFrames = [];
+            for (int t = 0; t < nFrames; t++) {
+              final start = t * hop;
+              final frame = Float64List(bins);
+              for (int k = 0; k < bins; k++) {
+                double r = 0.0, imag = 0.0;
+                for (int n = 0; n < frameSize; n++) {
+                  final sample = fullSamples[start + n];
+                  final angle = 2 * pi * k * n / frameSize;
+                  r += sample * cos(angle);
+                  imag -= sample * sin(angle);
+                }
+                frame[k] = sqrt(r * r + imag * imag) / frameSize;
+              }
+              spectrogramFrames.add(frame);
+            }
+          }
+        }
+      } catch (e) {
+        spectrogramFrames = null;
+      }
+
       // FFT for spectrum display
       final n = 4096;
       final re = Float64List(n);
@@ -172,6 +413,7 @@ class _HomeScreenState extends State<HomeScreen> {
         _spectrumMags = mags;
         // Store sampleRate for painter — we use a workaround via a field
         _sampleRate = sampleRate;
+        _spectrogramFrames = spectrogramFrames;
       });
     } catch (e) {
       // Spectrum is optional — just skip on error
@@ -265,47 +507,245 @@ class _HomeScreenState extends State<HomeScreen> {
     return Scaffold(
       backgroundColor: const Color(0xFF0A0A0F),
       body: SafeArea(
-        child: SingleChildScrollView(
-          padding: const EdgeInsets.all(20),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
+        child: DefaultTabController(
+          length: 2,
+          child: Stack(
             children: [
-              _buildHeader(),
-              const SizedBox(height: 28),
-              _buildDropZone(),
-              if (_error != null) ...[
-                const SizedBox(height: 12),
-                _buildError(),
-              ],
-              if (_filePath != null) ...[
-                const SizedBox(height: 16),
-                _buildFileInfo(),
-              ],
-              if (_spectrumMags != null) ...[
-                const SizedBox(height: 16),
-                _buildSpectrum(),
-              ],
-              const SizedBox(height: 24),
-              _buildBandSection(),
-              const SizedBox(height: 20),
-              _buildActions(),
-              if (_processing) ...[
-                const SizedBox(height: 16),
-                _buildProgress(),
-              ],
-              if (_results.isNotEmpty || _resultsWeb != null) ...[
-                const SizedBox(height: 24),
-                _buildResults(),
-              ],
-              if (_selectedBandsToMerge.isNotEmpty && (_results.isNotEmpty || _resultsWeb != null)) ...[
-                const SizedBox(height: 24),
-                _buildMergeSection(),
-              ],
-              const SizedBox(height: 32),
-              _buildFooter(),
+              Column(
+                children: [
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                        horizontal: 20, vertical: 12),
+                    child: _buildHeader(),
+                  ),
+                  Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 20),
+                    child: TabBar(
+                      labelColor: Colors.white,
+                      unselectedLabelColor: const Color(0xFF6A6A8A),
+                      indicatorColor: const Color(0xFF7C6CFC),
+                      tabs: const [
+                        Tab(text: 'Separator'),
+                        Tab(text: 'Session')
+                      ],
+                    ),
+                  ),
+                  Expanded(
+                    child: TabBarView(
+                      children: [
+                        SingleChildScrollView(
+                          padding: const EdgeInsets.all(20),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              const SizedBox(height: 8),
+                              _buildDropZone(),
+                              if (_error != null) ...[
+                                const SizedBox(height: 12),
+                                _buildError(),
+                              ],
+                              if (_filePath != null || _fileBytes != null) ...[
+                                const SizedBox(height: 16),
+                                _buildFileInfo(),
+                                const SizedBox(height: 8),
+                                Row(
+                                  children: [
+                                    ElevatedButton(
+                                      onPressed: _saveCurrentToSession,
+                                      style: ElevatedButton.styleFrom(
+                                        backgroundColor:
+                                            const Color(0xFF7C6CFC),
+                                      ),
+                                      child: const Text('Save to Session'),
+                                    ),
+                                    const SizedBox(width: 12),
+                                    TextButton(
+                                      onPressed: () => setState(() {
+                                        _filePath = null;
+                                        _fileName = null;
+                                        _fileSize = null;
+                                        _spectrumMags = null;
+                                        _results = [];
+                                      }),
+                                      child: const Text('Clear Selection'),
+                                    ),
+                                  ],
+                                ),
+                              ],
+                              if (_spectrumMags != null) ...[
+                                const SizedBox(height: 16),
+                                _buildSpectrum(),
+                              ],
+                              const SizedBox(height: 24),
+                              _buildBandSection(),
+                              const SizedBox(height: 20),
+                              _buildActions(),
+                              if (_processing) ...[
+                                const SizedBox(height: 16),
+                                _buildProgress(),
+                              ],
+                              if (_results.isNotEmpty ||
+                                  _resultsWeb != null) ...[
+                                const SizedBox(height: 24),
+                                _buildResults(),
+                              ],
+                              if (_selectedBandsToMerge.isNotEmpty &&
+                                  (_results.isNotEmpty ||
+                                      _resultsWeb != null)) ...[
+                                const SizedBox(height: 24),
+                                _buildMergeSection(),
+                              ],
+                              const SizedBox(height: 32),
+                              _buildFooter(),
+                            ],
+                          ),
+                        ),
+                        _buildSessionTab(),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+              if (_loadingFile || _processing)
+                Positioned.fill(
+                  child: ProcessingOverlay(
+                    label: _processing ? 'Processing...' : 'Loading file...',
+                  ),
+                ),
             ],
           ),
         ),
+      ),
+    );
+  }
+
+  Widget _buildSessionTab() {
+    final maxDuration = _savedSongs.isEmpty
+        ? 0.0
+        : _savedSongs
+            .map((s) => s.durationSeconds + s.offsetSeconds)
+            .reduce((a, b) => a > b ? a : b);
+    return SingleChildScrollView(
+      padding: const EdgeInsets.all(20),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Text('SAVED SONGS',
+              style: TextStyle(fontSize: 12, color: Color(0xFF6A6A8A))),
+          const SizedBox(height: 12),
+          if (_savedSongs.isEmpty) ...[
+            const Text('No songs saved in this session.'),
+          ] else ...[
+            ..._savedSongs.map((s) => Container(
+                  margin: const EdgeInsets.only(bottom: 12),
+                  padding: const EdgeInsets.all(12),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFF12121A),
+                    border: Border.all(color: const Color(0xFF2A2A3A)),
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          Checkbox(
+                            value: _songSelected[s.id] ?? false,
+                            onChanged: (v) => setState(
+                                () => _songSelected[s.id] = v ?? false),
+                          ),
+                          GestureDetector(
+                            onTap: () => _togglePreviewForSaved(s),
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 8, vertical: 6),
+                              decoration: BoxDecoration(
+                                borderRadius: BorderRadius.circular(6),
+                                border:
+                                    Border.all(color: const Color(0xFF2A2A3A)),
+                              ),
+                              child: Icon(
+                                  _previewId == s.id && _previewPlaying
+                                      ? Icons.stop
+                                      : Icons.play_arrow,
+                                  size: 16,
+                                  color: Colors.white),
+                            ),
+                          ),
+                          const SizedBox(width: 10),
+                          Expanded(
+                              child: Text(s.name,
+                                  style: const TextStyle(color: Colors.white))),
+                          Text('${s.durationSeconds.toStringAsFixed(2)}s',
+                              style: const TextStyle(color: Color(0xFF6A6A8A))),
+                        ],
+                      ),
+                      const SizedBox(height: 8),
+                      Row(
+                        children: [
+                          const Text('Offset',
+                              style: TextStyle(color: Color(0xFF6A6A8A))),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Slider(
+                              value: s.offsetSeconds.clamp(0.0, maxDuration),
+                              min: 0.0,
+                              max: max(0.0, maxDuration),
+                              onChanged: (v) =>
+                                  setState(() => s.offsetSeconds = v),
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          Text('${s.offsetSeconds.toStringAsFixed(2)}s',
+                              style: const TextStyle(color: Color(0xFF6A6A8A))),
+                        ],
+                      ),
+                    ],
+                  ),
+                )),
+            const SizedBox(height: 12),
+            Row(
+              children: [
+                ElevatedButton(
+                  onPressed:
+                      _savedSongs.any((s) => _songSelected[s.id] == true) &&
+                              !_merging
+                          ? _mergeSavedSongs
+                          : null,
+                  child: const Text('Merge Selected'),
+                ),
+                const SizedBox(width: 12),
+                TextButton(
+                  onPressed: () => setState(() {
+                    _savedSongs.clear();
+                    _songSelected.clear();
+                  }),
+                  child: const Text('Clear Session'),
+                ),
+              ],
+            ),
+            if (_merging) ...[
+              const SizedBox(height: 12),
+              LinearProgressIndicator(value: _progress),
+            ],
+            if (_mergedFileBytes != null || _mergedFilePath != null) ...[
+              const SizedBox(height: 12),
+              Row(
+                children: [
+                  ElevatedButton(
+                    onPressed: () {
+                      if (_mergedFileBytes != null)
+                        _downloadMergedWeb();
+                      else
+                        _downloadMergedNative();
+                    },
+                    child: const Text('Download Merged'),
+                  ),
+                ],
+              ),
+            ],
+          ],
+        ],
       ),
     );
   }
@@ -395,9 +835,11 @@ class _HomeScreenState extends State<HomeScreen> {
               ),
             ),
             const SizedBox(height: 6),
-            const Text(
-              'WAV supported · MP3/OGG after conversion',
-              style: TextStyle(fontSize: 12, color: Color(0xFF6A6A8A)),
+            Text(
+              kIsWeb
+                  ? 'Web: upload WAV only (conversion unavailable in browser)'
+                  : 'WAV supported · MP3/OGG will be auto-converted',
+              style: const TextStyle(fontSize: 12, color: Color(0xFF6A6A8A)),
             ),
           ],
         ),
@@ -470,6 +912,41 @@ class _HomeScreenState extends State<HomeScreen> {
             ),
             child: const Text('Remove', style: TextStyle(fontSize: 12)),
           ),
+          const SizedBox(width: 8),
+          // Play original
+          GestureDetector(
+            onTap: () {
+              final id = 'orig';
+              if (_filePath != null) {
+                _togglePreviewForNative(id, _filePath!);
+              } else if (_fileBytes != null) {
+                _togglePreviewForBytes(id, _fileBytes!);
+              }
+            },
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+              decoration: BoxDecoration(
+                border: Border.all(color: const Color(0xFF2A2A3A)),
+                borderRadius: BorderRadius.circular(8),
+              ),
+              child: Row(
+                children: [
+                  Icon(
+                      _previewId == 'orig' && _previewPlaying
+                          ? Icons.stop
+                          : Icons.play_arrow,
+                      size: 14,
+                      color: const Color(0xFFE8E8F0)),
+                  const SizedBox(width: 5),
+                  const Text('Preview',
+                      style: TextStyle(
+                          fontSize: 12,
+                          color: Color(0xFFE8E8F0),
+                          fontFamily: 'monospace')),
+                ],
+              ),
+            ),
+          ),
         ],
       ),
     );
@@ -489,6 +966,7 @@ class _HomeScreenState extends State<HomeScreen> {
               painter: SpectrumPainter(
                 magnitudes: _spectrumMags,
                 sampleRate: _sampleRate,
+                bands: kBands,
               ),
             ),
           ),
@@ -524,6 +1002,7 @@ class _HomeScreenState extends State<HomeScreen> {
                     fontFamily: 'monospace')),
           ],
         ),
+        // Spectrogram-only UI: no sinusoidal visualization
       ],
     );
   }
@@ -652,7 +1131,8 @@ class _HomeScreenState extends State<HomeScreen> {
           ..._resultsWeb!
               .map((entry) => _buildWebResultTile(entry.key, entry.value))
         else
-          ..._results.map((entry) => _buildNativeResultTile(entry.key, entry.value)),
+          ..._results
+              .map((entry) => _buildNativeResultTile(entry.key, entry.value)),
       ],
     );
   }
@@ -684,7 +1164,8 @@ class _HomeScreenState extends State<HomeScreen> {
               width: 20,
               height: 20,
               decoration: BoxDecoration(
-                color: isSelected ? const Color(0xFF7C6CFC) : Colors.transparent,
+                color:
+                    isSelected ? const Color(0xFF7C6CFC) : Colors.transparent,
                 border: Border.all(
                   color: isSelected
                       ? const Color(0xFF7C6CFC)
@@ -757,6 +1238,49 @@ class _HomeScreenState extends State<HomeScreen> {
               ),
             ),
           ),
+          const SizedBox(width: 8),
+          GestureDetector(
+            onTap: () => _togglePreviewForNative(band.id, filePath),
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+              decoration: BoxDecoration(
+                border: Border.all(color: const Color(0xFF2A2A3A)),
+                borderRadius: BorderRadius.circular(8),
+              ),
+              child: Row(
+                children: [
+                  Icon(
+                      _previewId == band.id && _previewPlaying
+                          ? Icons.stop
+                          : Icons.play_arrow,
+                      size: 14,
+                      color: const Color(0xFFE8E8F0)),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(width: 8),
+          GestureDetector(
+            onTap: () => _saveBandToSession(band: band, filePath: filePath),
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+              decoration: BoxDecoration(
+                border: Border.all(color: const Color(0xFF2A2A3A)),
+                borderRadius: BorderRadius.circular(8),
+              ),
+              child: Row(
+                children: const [
+                  Icon(Icons.save, size: 14, color: Color(0xFFE8E8F0)),
+                  SizedBox(width: 5),
+                  Text('Save',
+                      style: TextStyle(
+                          fontSize: 12,
+                          color: Color(0xFFE8E8F0),
+                          fontFamily: 'monospace')),
+                ],
+              ),
+            ),
+          ),
         ],
       ),
     );
@@ -789,7 +1313,8 @@ class _HomeScreenState extends State<HomeScreen> {
               width: 20,
               height: 20,
               decoration: BoxDecoration(
-                color: isSelected ? const Color(0xFF7C6CFC) : Colors.transparent,
+                color:
+                    isSelected ? const Color(0xFF7C6CFC) : Colors.transparent,
                 border: Border.all(
                   color: isSelected
                       ? const Color(0xFF7C6CFC)
@@ -862,6 +1387,49 @@ class _HomeScreenState extends State<HomeScreen> {
               ),
             ),
           ),
+          const SizedBox(width: 8),
+          GestureDetector(
+            onTap: () => _togglePreviewForBytes(band.id, wavBytes),
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+              decoration: BoxDecoration(
+                border: Border.all(color: const Color(0xFF2A2A3A)),
+                borderRadius: BorderRadius.circular(8),
+              ),
+              child: Row(
+                children: [
+                  Icon(
+                      _previewId == band.id && _previewPlaying
+                          ? Icons.stop
+                          : Icons.play_arrow,
+                      size: 14,
+                      color: const Color(0xFFE8E8F0)),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(width: 8),
+          GestureDetector(
+            onTap: () => _saveBandToSession(band: band, bytes: wavBytes),
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+              decoration: BoxDecoration(
+                border: Border.all(color: const Color(0xFF2A2A3A)),
+                borderRadius: BorderRadius.circular(8),
+              ),
+              child: Row(
+                children: const [
+                  Icon(Icons.save, size: 14, color: Color(0xFFE8E8F0)),
+                  SizedBox(width: 5),
+                  Text('Save',
+                      style: TextStyle(
+                          fontSize: 12,
+                          color: Color(0xFFE8E8F0),
+                          fontFamily: 'monospace')),
+                ],
+              ),
+            ),
+          ),
         ],
       ),
     );
@@ -917,6 +1485,154 @@ class _HomeScreenState extends State<HomeScreen> {
           duration: const Duration(seconds: 2),
         ),
       );
+    }
+  }
+
+  Future<void> _saveBandToSession({
+    required FrequencyBand band,
+    String? filePath,
+    Uint8List? bytes,
+  }) async {
+    try {
+      Uint8List data;
+      if (bytes != null) {
+        data = bytes;
+      } else if (filePath != null) {
+        data = await File(filePath).readAsBytes();
+      } else {
+        throw Exception('No audio data');
+      }
+
+      final meta = _parseWavMetadata(data);
+
+      final song = SavedSong(
+        id: DateTime.now().microsecondsSinceEpoch.toString(),
+        name: '${band.name}.wav',
+        filePath: null,
+        bytes: data,
+        sampleRate: meta['sampleRate'] as int,
+        numSamples: meta['numSamples'] as int,
+        numChannels: meta['numChannels'] as int,
+        bitsPerSample: meta['bitsPerSample'] as int,
+      );
+
+      setState(() {
+        _savedSongs.add(song);
+        _songSelected[song.id] = false;
+      });
+
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Saved band to session: ${band.name}')),
+      );
+    } catch (e) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Save error: $e')),
+      );
+    }
+  }
+
+  Future<void> _togglePreviewForNative(String id, String filePath) async {
+    try {
+      if (_previewId == id && _previewPlaying) {
+        await _previewPlayer.stop();
+        setState(() {
+          _previewPlaying = false;
+          _previewId = null;
+        });
+        return;
+      }
+
+      await _previewPlayer.setFilePath(filePath);
+      await _previewPlayer.play();
+      setState(() {
+        _previewPlaying = true;
+        _previewId = id;
+      });
+      _previewPlayer.playerStateStream.listen((state) {
+        if (state.processingState == ProcessingState.completed) {
+          setState(() {
+            _previewPlaying = false;
+            _previewId = null;
+          });
+        }
+      });
+    } catch (e) {
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text('Play error: $e')));
+    }
+  }
+
+  Future<void> _togglePreviewForBytes(String id, Uint8List bytes) async {
+    try {
+      if (_previewId == id && _previewPlaying) {
+        if (kIsWeb) {
+          _webAudioElement?.pause();
+          try {
+            html.Url.revokeObjectUrl(_webAudioElement!.src);
+          } catch (_) {}
+          _webAudioElement = null;
+        } else {
+          await _previewPlayer.stop();
+        }
+        setState(() {
+          _previewPlaying = false;
+          _previewId = null;
+        });
+        return;
+      }
+
+      if (kIsWeb) {
+        final blob = html.Blob([bytes], 'audio/wav');
+        final url = html.Url.createObjectUrlFromBlob(blob);
+        _webAudioElement?.pause();
+        _webAudioElement = html.AudioElement()
+          ..src = url
+          ..play();
+        setState(() {
+          _previewPlaying = true;
+          _previewId = id;
+        });
+        _webAudioElement?.onEnded.listen((_) {
+          try {
+            html.Url.revokeObjectUrl(url);
+          } catch (_) {}
+          setState(() {
+            _previewPlaying = false;
+            _previewId = null;
+          });
+        });
+      } else {
+        // Write bytes to temp file and play via just_audio
+        final tmp = await getTemporaryDirectory();
+        final path =
+            '${tmp.path}/preview_${DateTime.now().microsecondsSinceEpoch}.wav';
+        await File(path).writeAsBytes(bytes);
+        await _previewPlayer.setFilePath(path);
+        await _previewPlayer.play();
+        setState(() {
+          _previewPlaying = true;
+          _previewId = id;
+        });
+        _previewPlayer.playerStateStream.listen((state) {
+          if (state.processingState == ProcessingState.completed) {
+            setState(() {
+              _previewPlaying = false;
+              _previewId = null;
+            });
+          }
+        });
+      }
+    } catch (e) {
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text('Play error: $e')));
+    }
+  }
+
+  Future<void> _togglePreviewForSaved(SavedSong s) async {
+    if (s.bytes != null) {
+      await _togglePreviewForBytes(s.id, s.bytes!);
+    } else if (s.filePath != null) {
+      await _togglePreviewForNative(s.id, s.filePath!);
     }
   }
 
@@ -1026,7 +1742,8 @@ class _HomeScreenState extends State<HomeScreen> {
                 style: ElevatedButton.styleFrom(
                   backgroundColor: const Color(0xFF3CF4B0),
                   foregroundColor: Colors.black87,
-                  disabledBackgroundColor: const Color(0xFF3CF4B0).withAlpha(76),
+                  disabledBackgroundColor:
+                      const Color(0xFF3CF4B0).withAlpha(76),
                   padding: const EdgeInsets.symmetric(vertical: 14),
                   shape: RoundedRectangleBorder(
                     borderRadius: BorderRadius.circular(10),
@@ -1043,7 +1760,8 @@ class _HomeScreenState extends State<HomeScreen> {
             child: LinearProgressIndicator(
               value: _progress,
               backgroundColor: const Color(0xFF1A1A26),
-              valueColor: const AlwaysStoppedAnimation<Color>(Color(0xFF3CF4B0)),
+              valueColor:
+                  const AlwaysStoppedAnimation<Color>(Color(0xFF3CF4B0)),
               minHeight: 6,
             ),
           ),
@@ -1059,7 +1777,8 @@ class _HomeScreenState extends State<HomeScreen> {
             ),
             child: Row(
               children: [
-                const Icon(Icons.check_circle, size: 24, color: Color(0xFF3CF4B0)),
+                const Icon(Icons.check_circle,
+                    size: 24, color: Color(0xFF3CF4B0)),
                 const SizedBox(width: 12),
                 Expanded(
                   child: const Column(
@@ -1093,7 +1812,8 @@ class _HomeScreenState extends State<HomeScreen> {
                     }
                   },
                   child: Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
                     decoration: BoxDecoration(
                       color: const Color(0xFF3CF4B0),
                       borderRadius: BorderRadius.circular(8),
@@ -1167,6 +1887,74 @@ class _HomeScreenState extends State<HomeScreen> {
           duration: const Duration(seconds: 2),
         ),
       );
+    }
+  }
+
+  Future<void> _mergeSavedSongs() async {
+    final selected =
+        _savedSongs.where((s) => _songSelected[s.id] == true).toList();
+    if (selected.isEmpty) return;
+
+    // Ensure all sampleRates match
+    final sr = selected.first.sampleRate;
+    if (selected.any((s) => s.sampleRate != sr)) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+            content: Text('All songs must have the same sample rate to merge')),
+      );
+      return;
+    }
+
+    setState(() {
+      _merging = true;
+      _mergedFileBytes = null;
+      _mergedFilePath = null;
+      _progress = 0.0;
+    });
+
+    try {
+      final offsetsInSamples = selected
+          .map((s) => (s.offsetSeconds * s.sampleRate).round())
+          .toList();
+
+      if (kIsWeb || selected.any((s) => s.bytes != null)) {
+        final audioBytes = selected.map((s) => s.bytes!).toList();
+        final merged = await FftProcessor.mergeBytesWithOffsets(
+          audioBytes: audioBytes,
+          offsetsInSamples: offsetsInSamples,
+          onProgress: (p) {
+            setState(() {
+              _progress = p;
+              _progressLabel = 'Merging…';
+            });
+          },
+        );
+        setState(() {
+          _mergedFileBytes = merged;
+          _merging = false;
+        });
+      } else {
+        final paths = selected.map((s) => s.filePath!).toList();
+        final mergedPath = await FftProcessor.mergeFilesWithOffsets(
+          filePaths: paths,
+          offsetsInSamples: offsetsInSamples,
+          onProgress: (p) {
+            setState(() {
+              _progress = p;
+              _progressLabel = 'Merging…';
+            });
+          },
+        );
+        setState(() {
+          _mergedFilePath = mergedPath;
+          _merging = false;
+        });
+      }
+    } catch (e) {
+      setState(() {
+        _merging = false;
+        _error = 'Merge failed: $e';
+      });
     }
   }
 

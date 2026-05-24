@@ -457,7 +457,8 @@ class FftProcessor {
       // Find data chunk
       int dataOffset = 12;
       while (dataOffset + 8 < bytes.length) {
-        final tag = String.fromCharCodes(bytes.sublist(dataOffset, dataOffset + 4));
+        final tag =
+            String.fromCharCodes(bytes.sublist(dataOffset, dataOffset + 4));
         final chunkSize = data.getUint32(dataOffset + 4, Endian.little);
         if (tag == 'data') {
           dataOffset += 8;
@@ -466,14 +467,16 @@ class FftProcessor {
         dataOffset += 8 + chunkSize;
       }
 
-      final numSamples = (bytes.length - dataOffset) ~/ (numChannels * (bitsPerSample ~/ 8));
+      final numSamples =
+          (bytes.length - dataOffset) ~/ (numChannels * (bitsPerSample ~/ 8));
       maxSamples = max(maxSamples, numSamples);
 
       // Extract samples for each channel
       for (int ch = 0; ch < numChannels; ch++) {
         final channelSamples = Float64List(numSamples);
         for (int i = 0; i < numSamples; i++) {
-          final bytePos = dataOffset + (i * numChannels + ch) * (bitsPerSample ~/ 8);
+          final bytePos =
+              dataOffset + (i * numChannels + ch) * (bitsPerSample ~/ 8);
           double sample;
           if (bitsPerSample == 16) {
             sample = data.getInt16(bytePos, Endian.little) / 32768.0;
@@ -493,7 +496,8 @@ class FftProcessor {
     }
 
     // Mix channels by summing samples
-    final mergedChannels = List.generate(numChannels, (_) => Float64List(maxSamples));
+    final mergedChannels =
+        List.generate(numChannels, (_) => Float64List(maxSamples));
     for (int ch = 0; ch < numChannels; ch++) {
       for (int i = 0; i < maxSamples; i++) {
         double sum = 0.0;
@@ -548,7 +552,8 @@ class FftProcessor {
       // Find data chunk
       int dataOffset = 12;
       while (dataOffset + 8 < bytes.length) {
-        final tag = String.fromCharCodes(bytes.sublist(dataOffset, dataOffset + 4));
+        final tag =
+            String.fromCharCodes(bytes.sublist(dataOffset, dataOffset + 4));
         final chunkSize = data.getUint32(dataOffset + 4, Endian.little);
         if (tag == 'data') {
           dataOffset += 8;
@@ -557,14 +562,16 @@ class FftProcessor {
         dataOffset += 8 + chunkSize;
       }
 
-      final numSamples = (bytes.length - dataOffset) ~/ (numChannels * (bitsPerSample ~/ 8));
+      final numSamples =
+          (bytes.length - dataOffset) ~/ (numChannels * (bitsPerSample ~/ 8));
       maxSamples = max(maxSamples, numSamples);
 
       // Extract samples for each channel
       for (int ch = 0; ch < numChannels; ch++) {
         final channelSamples = Float64List(numSamples);
         for (int i = 0; i < numSamples; i++) {
-          final bytePos = dataOffset + (i * numChannels + ch) * (bitsPerSample ~/ 8);
+          final bytePos =
+              dataOffset + (i * numChannels + ch) * (bitsPerSample ~/ 8);
           double sample;
           if (bitsPerSample == 16) {
             sample = data.getInt16(bytePos, Endian.little) / 32768.0;
@@ -584,7 +591,8 @@ class FftProcessor {
     }
 
     // Mix channels by summing samples
-    final mergedChannels = List.generate(numChannels, (_) => Float64List(maxSamples));
+    final mergedChannels =
+        List.generate(numChannels, (_) => Float64List(maxSamples));
     for (int ch = 0; ch < numChannels; ch++) {
       for (int i = 0; i < maxSamples; i++) {
         double sum = 0.0;
@@ -599,6 +607,197 @@ class FftProcessor {
     }
 
     // Encode back to WAV and return bytes
+    final wavBytes = encodeWav(mergedChannels, sampleRate);
+    onProgress(1.0);
+    return wavBytes;
+  }
+
+  /// Merge multiple WAV files (or bytes) with specified start offsets (in samples)
+  /// Native path version
+  static Future<String> mergeFilesWithOffsets({
+    required List<String> filePaths,
+    required List<int> offsetsInSamples,
+    required void Function(double progress) onProgress,
+  }) async {
+    if (filePaths.isEmpty || offsetsInSamples.length != filePaths.length) {
+      throw ArgumentError(
+          'filePaths and offsets must be non-empty and same length');
+    }
+
+    // Read first file to get audio params
+    final firstBytes = await File(filePaths[0]).readAsBytes();
+    final firstData = ByteData.sublistView(firstBytes);
+    final numChannels = firstData.getUint16(22, Endian.little);
+    final sampleRate = firstData.getUint32(24, Endian.little);
+    final bitsPerSample = firstData.getUint16(34, Endian.little);
+
+    // Parse all files and extract samples
+    final channels = List.generate(numChannels, (_) => <Float64List>[]);
+    var maxSamples = 0;
+
+    for (int fileIdx = 0; fileIdx < filePaths.length; fileIdx++) {
+      onProgress(fileIdx / filePaths.length);
+
+      final bytes = await File(filePaths[fileIdx]).readAsBytes();
+      final data = ByteData.sublistView(bytes);
+
+      int dataOffset = 12;
+      while (dataOffset + 8 < bytes.length) {
+        final tag =
+            String.fromCharCodes(bytes.sublist(dataOffset, dataOffset + 4));
+        final chunkSize = data.getUint32(dataOffset + 4, Endian.little);
+        if (tag == 'data') {
+          dataOffset += 8;
+          break;
+        }
+        dataOffset += 8 + chunkSize;
+      }
+
+      final numSamples =
+          (bytes.length - dataOffset) ~/ (numChannels * (bitsPerSample ~/ 8));
+      maxSamples = max(maxSamples, offsetsInSamples[fileIdx] + numSamples);
+
+      for (int ch = 0; ch < numChannels; ch++) {
+        final channelSamples = Float64List(numSamples);
+        for (int i = 0; i < numSamples; i++) {
+          final bytePos =
+              dataOffset + (i * numChannels + ch) * (bitsPerSample ~/ 8);
+          double sample;
+          if (bitsPerSample == 16) {
+            sample = data.getInt16(bytePos, Endian.little) / 32768.0;
+          } else if (bitsPerSample == 24) {
+            int raw = data.getUint8(bytePos) |
+                (data.getUint8(bytePos + 1) << 8) |
+                (data.getUint8(bytePos + 2) << 16);
+            if (raw >= 0x800000) raw -= 0x1000000;
+            sample = raw / 8388608.0;
+          } else {
+            sample = (data.getUint8(bytePos) - 128) / 128.0;
+          }
+          channelSamples[i] = sample;
+        }
+        channels[ch].add(channelSamples);
+      }
+    }
+
+    final mergedChannels =
+        List.generate(numChannels, (_) => Float64List(maxSamples));
+    final overlapCounts = List.generate(maxSamples, (_) => 0);
+
+    for (int fileIdx = 0; fileIdx < filePaths.length; fileIdx++) {
+      final offset = offsetsInSamples[fileIdx];
+      for (int ch = 0; ch < numChannels; ch++) {
+        final samples = channels[ch][fileIdx];
+        for (int i = 0; i < samples.length; i++) {
+          final pos = offset + i;
+          mergedChannels[ch][pos] += samples[i];
+          if (ch == 0) overlapCounts[pos] += 1;
+        }
+      }
+    }
+
+    for (int ch = 0; ch < numChannels; ch++) {
+      for (int i = 0; i < maxSamples; i++) {
+        final div = overlapCounts[i] > 0 ? overlapCounts[i] : 1;
+        mergedChannels[ch][i] = mergedChannels[ch][i] / div;
+      }
+    }
+
+    final wavBytes = encodeWav(mergedChannels, sampleRate);
+    final tempDir = await getTemporaryDirectory();
+    final outPath = '${tempDir.path}/merged_with_offsets.wav';
+    await File(outPath).writeAsBytes(wavBytes);
+
+    onProgress(1.0);
+    return outPath;
+  }
+
+  static Future<Uint8List> mergeBytesWithOffsets({
+    required List<Uint8List> audioBytes,
+    required List<int> offsetsInSamples,
+    required void Function(double progress) onProgress,
+  }) async {
+    if (audioBytes.isEmpty || offsetsInSamples.length != audioBytes.length) {
+      throw ArgumentError(
+          'audioBytes and offsets must be non-empty and same length');
+    }
+
+    final firstData = ByteData.sublistView(audioBytes[0]);
+    final numChannels = firstData.getUint16(22, Endian.little);
+    final sampleRate = firstData.getUint32(24, Endian.little);
+    final bitsPerSample = firstData.getUint16(34, Endian.little);
+
+    final channels = List.generate(numChannels, (_) => <Float64List>[]);
+    var maxSamples = 0;
+
+    for (int fileIdx = 0; fileIdx < audioBytes.length; fileIdx++) {
+      onProgress(fileIdx / audioBytes.length);
+
+      final bytes = audioBytes[fileIdx];
+      final data = ByteData.sublistView(bytes);
+
+      int dataOffset = 12;
+      while (dataOffset + 8 < bytes.length) {
+        final tag =
+            String.fromCharCodes(bytes.sublist(dataOffset, dataOffset + 4));
+        final chunkSize = data.getUint32(dataOffset + 4, Endian.little);
+        if (tag == 'data') {
+          dataOffset += 8;
+          break;
+        }
+        dataOffset += 8 + chunkSize;
+      }
+
+      final numSamples =
+          (bytes.length - dataOffset) ~/ (numChannels * (bitsPerSample ~/ 8));
+      maxSamples = max(maxSamples, offsetsInSamples[fileIdx] + numSamples);
+
+      for (int ch = 0; ch < numChannels; ch++) {
+        final channelSamples = Float64List(numSamples);
+        for (int i = 0; i < numSamples; i++) {
+          final bytePos =
+              dataOffset + (i * numChannels + ch) * (bitsPerSample ~/ 8);
+          double sample;
+          if (bitsPerSample == 16) {
+            sample = data.getInt16(bytePos, Endian.little) / 32768.0;
+          } else if (bitsPerSample == 24) {
+            int raw = data.getUint8(bytePos) |
+                (data.getUint8(bytePos + 1) << 8) |
+                (data.getUint8(bytePos + 2) << 16);
+            if (raw >= 0x800000) raw -= 0x1000000;
+            sample = raw / 8388608.0;
+          } else {
+            sample = (data.getUint8(bytePos) - 128) / 128.0;
+          }
+          channelSamples[i] = sample;
+        }
+        channels[ch].add(channelSamples);
+      }
+    }
+
+    final mergedChannels =
+        List.generate(numChannels, (_) => Float64List(maxSamples));
+    final overlapCounts = List.generate(maxSamples, (_) => 0);
+
+    for (int fileIdx = 0; fileIdx < audioBytes.length; fileIdx++) {
+      final offset = offsetsInSamples[fileIdx];
+      for (int ch = 0; ch < numChannels; ch++) {
+        final samples = channels[ch][fileIdx];
+        for (int i = 0; i < samples.length; i++) {
+          final pos = offset + i;
+          mergedChannels[ch][pos] += samples[i];
+          if (ch == 0) overlapCounts[pos] += 1;
+        }
+      }
+    }
+
+    for (int ch = 0; ch < numChannels; ch++) {
+      for (int i = 0; i < maxSamples; i++) {
+        final div = overlapCounts[i] > 0 ? overlapCounts[i] : 1;
+        mergedChannels[ch][i] = mergedChannels[ch][i] / div;
+      }
+    }
+
     final wavBytes = encodeWav(mergedChannels, sampleRate);
     onProgress(1.0);
     return wavBytes;
