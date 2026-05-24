@@ -8,7 +8,6 @@
       "version": "1.0.0+1",
       "dependencies": [
         "audio_waveforms",
-        "ffmpeg_kit_flutter_audio",
         "fftea",
         "file_picker",
         "flutter",
@@ -58,14 +57,6 @@
       "name": "fftea",
       "version": "1.5.0+1",
       "dependencies": []
-    },
-    {
-      "name": "ffmpeg_kit_flutter_audio",
-      "version": "6.0.3",
-      "dependencies": [
-        "ffmpeg_kit_flutter_platform_interface",
-        "flutter"
-      ]
     },
     {
       "name": "share_plus",
@@ -130,14 +121,17 @@
     },
     {
       "name": "file_picker",
-      "version": "6.2.1",
+      "version": "11.0.2",
       "dependencies": [
+        "cross_file",
+        "dbus",
         "ffi",
         "flutter",
         "flutter_plugin_android_lifecycle",
         "flutter_web_plugins",
         "path",
         "plugin_platform_interface",
+        "web",
         "win32"
       ]
     },
@@ -240,14 +234,6 @@
         "stream_channel",
         "string_scanner",
         "term_glyph"
-      ]
-    },
-    {
-      "name": "ffmpeg_kit_flutter_platform_interface",
-      "version": "0.2.1",
-      "dependencies": [
-        "flutter",
-        "plugin_platform_interface"
       ]
     },
     {
@@ -488,6 +474,21 @@
       ]
     },
     {
+      "name": "dbus",
+      "version": "0.7.13",
+      "dependencies": [
+        "args",
+        "ffi",
+        "meta",
+        "xml"
+      ]
+    },
+    {
+      "name": "web",
+      "version": "1.1.1",
+      "dependencies": []
+    },
+    {
       "name": "plugin_platform_interface",
       "version": "2.1.8",
       "dependencies": [
@@ -568,11 +569,6 @@
       ]
     },
     {
-      "name": "web",
-      "version": "1.1.1",
-      "dependencies": []
-    },
-    {
       "name": "platform",
       "version": "3.1.6",
       "dependencies": []
@@ -637,6 +633,20 @@
       "dependencies": []
     },
     {
+      "name": "xml",
+      "version": "7.0.1",
+      "dependencies": [
+        "collection",
+        "meta",
+        "petitparser"
+      ]
+    },
+    {
+      "name": "args",
+      "version": "2.7.0",
+      "dependencies": []
+    },
+    {
       "name": "vm_service",
       "version": "15.2.0",
       "dependencies": []
@@ -682,9 +692,12 @@
       ]
     },
     {
-      "name": "args",
-      "version": "2.7.0",
-      "dependencies": []
+      "name": "petitparser",
+      "version": "7.0.2",
+      "dependencies": [
+        "collection",
+        "meta"
+      ]
     },
     {
       "name": "yaml",

@@ -4,8 +4,9 @@ import 'dart:typed_data';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:file_picker/file_picker.dart';
-import 'package:ffmpeg_kit_flutter_audio/ffmpeg_kit.dart';
-import 'package:ffmpeg_kit_flutter_audio/return_code.dart';
+// Use local stubs for FFmpeg during development/build so Android can compile
+import 'package:fft_audio_separator/src/ffmpeg_stub.dart';
+import 'package:fft_audio_separator/src/return_code_stub.dart';
 import 'package:path_provider/path_provider.dart';
 import '../models/frequency_band.dart';
 import '../services/fft_processor.dart';
@@ -14,10 +15,10 @@ import '../widgets/spectrum_painter.dart';
 import '../widgets/processing_overlay.dart';
 import 'package:just_audio/just_audio.dart';
 
-// Web only: dart:html for browser download
-// Web only: dart:html for browser download
-import 'dart:html' as html;
+// Web-only html API (conditional): real `dart:html` on web, stubs elsewhere
+import 'package:fft_audio_separator/src/html_stub.dart' as html;
 
+// Metadata holder for a saved song in the session
 class SavedSong {
   final String id;
   final String name;
@@ -89,13 +90,15 @@ class _HomeScreenState extends State<HomeScreen> {
 
   String? _error;
 
+  // Format bytes into human-readable string
   String _formatSize(int bytes) {
     if (bytes < 1024 * 1024) return '${(bytes / 1024).toStringAsFixed(1)} KB';
     return '${(bytes / 1024 / 1024).toStringAsFixed(1)} MB';
   }
 
+  // Pick an audio file (web or native) and prepare bytes/path
   Future<void> _pickFile() async {
-    final result = await FilePicker.platform.pickFiles(
+    final result = await FilePicker.pickFiles(
       type: kIsWeb ? FileType.custom : FileType.audio,
       allowedExtensions: kIsWeb ? ['wav'] : null,
       allowMultiple: false,
@@ -104,7 +107,7 @@ class _HomeScreenState extends State<HomeScreen> {
     if (result == null || result.files.isEmpty) return;
 
     final file = result.files.first;
-    String? fileName = file.name;
+    String fileName = file.name ?? 'unnamed.wav';
     final fileSize = file.size;
     Uint8List? bytes = file.bytes;
     String? filePath;
@@ -193,6 +196,7 @@ class _HomeScreenState extends State<HomeScreen> {
     });
   }
 
+  // Save current selected audio into the in-memory session list
   Future<void> _saveCurrentToSession() async {
     if (_filePath == null && _fileBytes == null) {
       ScaffoldMessenger.of(context).showSnackBar(
@@ -257,6 +261,7 @@ class _HomeScreenState extends State<HomeScreen> {
     super.dispose();
   }
 
+  // Parse WAV metadata (channels, sampleRate, bitsPerSample, numSamples)
   Map<String, int> _parseWavMetadata(Uint8List bytes) {
     final data = ByteData.sublistView(bytes);
     int dataOffset = 12;
@@ -283,31 +288,29 @@ class _HomeScreenState extends State<HomeScreen> {
     };
   }
 
+  // Compute a small spectrum from a WAV file path
   Future<void> _computeSpectrum(String path) async {
     try {
       final bytes = await File(path).readAsBytes();
       await _computeSpectrumFromBytes(bytes);
     } catch (e) {
-      // Spectrum is optional — just skip on error
+      // ignore errors for optional spectrum
     }
   }
 
+  // Compute spectrum and short spectrogram from WAV bytes
   Future<void> _computeSpectrumFromBytes(Uint8List bytes) async {
     try {
       final data = ByteData.sublistView(bytes);
-
-      // Parse WAV
       if (bytes.length < 44) return;
       final tag = String.fromCharCodes(bytes.sublist(0, 4));
       if (tag != 'RIFF') {
         setState(() => _error =
-            'Please use a WAV file (or convert your MP3 to WAV first — see instructions below).');
+            'Please use a WAV file (or convert your MP3 to WAV first).');
         return;
       }
 
       final sampleRate = data.getUint32(24, Endian.little);
-
-      // Keep using static `kBands` ranges for display and processing.
       final numChannels = data.getUint16(22, Endian.little);
       final bitsPerSample = data.getUint16(34, Endian.little);
 
@@ -341,7 +344,6 @@ class _HomeScreenState extends State<HomeScreen> {
         samples[i] = s;
       }
 
-      // Compute a short spectrogram from the first few seconds (max 5s)
       List<Float64List>? spectrogramFrames;
       try {
         final maxSeconds = 5;
@@ -388,7 +390,6 @@ class _HomeScreenState extends State<HomeScreen> {
         spectrogramFrames = null;
       }
 
-      // FFT for spectrum display
       final n = 4096;
       final re = Float64List(n);
       for (int i = 0; i < n; i++) {
@@ -397,7 +398,6 @@ class _HomeScreenState extends State<HomeScreen> {
       }
       FftProcessor.filterBand(samples, sampleRate, 20, 20000);
 
-      // Compute magnitudes directly (simple DFT for spectrum display)
       final mags = Float64List(n ~/ 2);
       for (int k = 0; k < n ~/ 2; k++) {
         double r = 0, imag = 0;
@@ -411,17 +411,17 @@ class _HomeScreenState extends State<HomeScreen> {
 
       setState(() {
         _spectrumMags = mags;
-        // Store sampleRate for painter — we use a workaround via a field
         _sampleRate = sampleRate;
         _spectrogramFrames = spectrogramFrames;
       });
     } catch (e) {
-      // Spectrum is optional — just skip on error
+      // ignore
     }
   }
 
   int _sampleRate = 44100;
 
+  // Run band separation using FftProcessor for selected bands
   Future<void> _process() async {
     if (_filePath == null && _fileBytes == null) {
       setState(() {

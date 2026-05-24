@@ -5,10 +5,9 @@ import 'package:path_provider/path_provider.dart';
 import '../models/frequency_band.dart';
 
 class FftProcessor {
-  // In-place Cooley-Tukey FFT (radix-2, DIT)
+  // In-place radix-2 Cooley-Tukey FFT (decimation-in-time)
   static void _fft(Float64List re, Float64List im) {
     final n = re.length;
-    // Bit-reversal permutation
     int j = 0;
     for (int i = 1; i < n; i++) {
       int bit = n >> 1;
@@ -25,7 +24,7 @@ class FftProcessor {
         im[j] = tmp;
       }
     }
-    // Butterfly stages
+
     for (int len = 2; len <= n; len <<= 1) {
       final half = len >> 1;
       final angle = -2.0 * pi / len;
@@ -48,6 +47,7 @@ class FftProcessor {
     }
   }
 
+  // Inverse FFT using negation and scaling
   static void _ifft(Float64List re, Float64List im) {
     final n = re.length;
     for (int i = 0; i < n; i++) im[i] = -im[i];
@@ -58,7 +58,7 @@ class FftProcessor {
     }
   }
 
-  // Hann window
+  // Generate Hann window of given size
   static Float64List _hannWindow(int size) {
     final w = Float64List(size);
     for (int i = 0; i < size; i++) {
@@ -67,8 +67,8 @@ class FftProcessor {
     return w;
   }
 
-  /// Overlap-add band-pass filter
-  /// Returns filtered samples (same length as input)
+  // Band-pass filter using overlap-add FFT processing
+  // Returns filtered samples with same length as input
   static Float64List filterBand(
     Float64List samples,
     int sampleRate,
@@ -99,7 +99,6 @@ class FftProcessor {
 
       _fft(re, im);
 
-      // Band-pass: zero bins outside [binLo, binHi] and its mirror
       for (int k = 0; k < fftSize; k++) {
         final mirror = (fftSize - k) % fftSize;
         final inBand =
@@ -126,7 +125,7 @@ class FftProcessor {
     return Float64List.sublistView(out, 0, samples.length);
   }
 
-  /// Encode interleaved PCM samples to WAV bytes
+  // Encode interleaved PCM samples to WAV bytes
   static Uint8List encodeWav(
     List<Float64List> channels,
     int sampleRate,
@@ -165,8 +164,8 @@ class FftProcessor {
     writeU32(36 + dataSize);
     writeStr('WAVE');
     writeStr('fmt ');
-    writeU32(16); // chunk size
-    writeU16(1); // PCM
+    writeU32(16);
+    writeU16(1);
     writeU16(numChannels);
     writeU32(sampleRate);
     writeU32(byteRate);
@@ -185,8 +184,8 @@ class FftProcessor {
     return bytes.buffer.asUint8List();
   }
 
-  /// Full pipeline: read WAV/PCM from file, filter each band, write output WAVs
-  /// Returns list of output file paths
+  // Read WAV file, filter each band, and write output WAV files
+  // Returns list of output file paths
   static Future<List<String>> separateBands({
     required String inputPath,
     required List<FrequencyBand> bands,
@@ -194,18 +193,13 @@ class FftProcessor {
   }) async {
     onProgress('Reading audio…', 0.0);
 
-    // Read raw WAV bytes and parse header
     final inputFile = File(inputPath);
     final bytes = await inputFile.readAsBytes();
     final data = ByteData.sublistView(bytes);
-
-    // Parse WAV header
-    // Offset 22: numChannels, 24: sampleRate, 34: bitsPerSample, 44+: data
     final numChannels = data.getUint16(22, Endian.little);
     final sampleRate = data.getUint32(24, Endian.little);
     final bitsPerSample = data.getUint16(34, Endian.little);
 
-    // Find data chunk (skip non-standard headers)
     int dataOffset = 12;
     while (dataOffset + 8 < bytes.length) {
       final tag =
@@ -221,7 +215,6 @@ class FftProcessor {
     final numSamples =
         (bytes.length - dataOffset) ~/ (numChannels * (bitsPerSample ~/ 8));
 
-    // De-interleave samples into channels
     final channels = List.generate(numChannels, (_) => Float64List(numSamples));
     for (int i = 0; i < numSamples; i++) {
       for (int ch = 0; ch < numChannels; ch++) {
@@ -276,8 +269,7 @@ class FftProcessor {
     return outputPaths;
   }
 
-  /// Full pipeline: read WAV/PCM from bytes, filter each band, return output WAV bytes
-  /// Returns list of WAV bytes for each band
+  // Read WAV bytes, filter each band, and return WAV bytes per band
   static Future<List<Uint8List>> separateBandsFromBytes({
     required Uint8List audioBytes,
     required List<FrequencyBand> bands,
@@ -288,12 +280,10 @@ class FftProcessor {
     final bytes = audioBytes;
     final data = ByteData.sublistView(bytes);
 
-    // Parse WAV header
     final numChannels = data.getUint16(22, Endian.little);
     final sampleRate = data.getUint32(24, Endian.little);
     final bitsPerSample = data.getUint16(34, Endian.little);
 
-    // Find data chunk (skip non-standard headers)
     int dataOffset = 12;
     while (dataOffset + 8 < bytes.length) {
       final tag =
@@ -309,7 +299,6 @@ class FftProcessor {
     final numSamples =
         (bytes.length - dataOffset) ~/ (numChannels * (bitsPerSample ~/ 8));
 
-    // De-interleave samples into channels
     final channels = List.generate(numChannels, (_) => Float64List(numSamples));
     for (int i = 0; i < numSamples; i++) {
       for (int ch = 0; ch < numChannels; ch++) {
@@ -361,7 +350,7 @@ class FftProcessor {
     return outputBytes;
   }
 
-  // Compute N uniform bands from 0..Nyquist (sampleRate/2) using colors/descriptions from kBands
+  // Compute N uniform frequency bands from 0 to Nyquist
   static List<FrequencyBand> _uniformBands(int sampleRate, int nBands) {
     final nyq = sampleRate / 2.0;
     final step = nyq / nBands;
@@ -384,7 +373,7 @@ class FftProcessor {
     return result;
   }
 
-  /// Convenience: separate into N uniform bands computed from file bytes
+  // Convenience: separate into N uniform bands computed from bytes
   static Future<List<Uint8List>> separateBandsUniformlyFromBytes({
     required Uint8List audioBytes,
     int nBands = 5,
@@ -394,7 +383,6 @@ class FftProcessor {
     final bytes = audioBytes;
     final data = ByteData.sublistView(bytes);
 
-    // Parse sampleRate from header (assumes valid WAV)
     final sampleRate = data.getUint32(24, Endian.little);
 
     final bands = _uniformBands(sampleRate, nBands);
@@ -405,13 +393,12 @@ class FftProcessor {
     );
   }
 
-  /// Convenience: separate into N uniform bands computed from input file
+  // Convenience: separate into N uniform bands computed from input file
   static Future<List<String>> separateBandsUniformly({
     required String inputPath,
     int nBands = 5,
     required void Function(String label, double progress) onProgress,
   }) async {
-    // Read header to get sampleRate
     final inputFile = File(inputPath);
     final bytes = await inputFile.readAsBytes();
     final data = ByteData.sublistView(bytes);
@@ -425,7 +412,7 @@ class FftProcessor {
     );
   }
 
-  /// Merge multiple band WAV files into a single WAV file
+  // Merge multiple band WAV files into a single WAV file
   static Future<String> mergeBands({
     required List<String> bandFilePaths,
     required void Function(double progress) onProgress,
@@ -434,7 +421,6 @@ class FftProcessor {
       throw ArgumentError('At least one band file is required');
     }
 
-    // Read first file to get audio parameters
     final firstFile = File(bandFilePaths[0]);
     final firstBytes = await firstFile.readAsBytes();
     final firstData = ByteData.sublistView(firstBytes);
@@ -443,7 +429,6 @@ class FftProcessor {
     final sampleRate = firstData.getUint32(24, Endian.little);
     final bitsPerSample = firstData.getUint16(34, Endian.little);
 
-    // Parse all files and extract samples
     final channels = List.generate(numChannels, (_) => <Float64List>[]);
     var maxSamples = 0;
 
@@ -454,7 +439,6 @@ class FftProcessor {
       final bytes = await file.readAsBytes();
       final data = ByteData.sublistView(bytes);
 
-      // Find data chunk
       int dataOffset = 12;
       while (dataOffset + 8 < bytes.length) {
         final tag =
@@ -471,7 +455,6 @@ class FftProcessor {
           (bytes.length - dataOffset) ~/ (numChannels * (bitsPerSample ~/ 8));
       maxSamples = max(maxSamples, numSamples);
 
-      // Extract samples for each channel
       for (int ch = 0; ch < numChannels; ch++) {
         final channelSamples = Float64List(numSamples);
         for (int i = 0; i < numSamples; i++) {
@@ -495,7 +478,6 @@ class FftProcessor {
       }
     }
 
-    // Mix channels by summing samples
     final mergedChannels =
         List.generate(numChannels, (_) => Float64List(maxSamples));
     for (int ch = 0; ch < numChannels; ch++) {
@@ -506,15 +488,12 @@ class FftProcessor {
             sum += channelSamples[i];
           }
         }
-        // Normalize by averaging to prevent clipping
         mergedChannels[ch][i] = sum / bandFilePaths.length;
       }
     }
 
-    // Encode back to WAV
     final wavBytes = encodeWav(mergedChannels, sampleRate);
 
-    // Save to temporary file
     final tempDir = await getTemporaryDirectory();
     final outPath = '${tempDir.path}/merged_audio.wav';
     await File(outPath).writeAsBytes(wavBytes);
@@ -523,7 +502,7 @@ class FftProcessor {
     return outPath;
   }
 
-  /// Merge multiple band WAV bytes into a single WAV bytes
+  // Merge multiple band WAV bytes into a single WAV bytes
   static Future<Uint8List> mergeBandsFromBytes({
     required List<Uint8List> bandAudioBytes,
     required void Function(double progress) onProgress,
@@ -532,14 +511,12 @@ class FftProcessor {
       throw ArgumentError('At least one band audio is required');
     }
 
-    // Read first bytes to get audio parameters
     final firstData = ByteData.sublistView(bandAudioBytes[0]);
 
     final numChannels = firstData.getUint16(22, Endian.little);
     final sampleRate = firstData.getUint32(24, Endian.little);
     final bitsPerSample = firstData.getUint16(34, Endian.little);
 
-    // Parse all bytes and extract samples
     final channels = List.generate(numChannels, (_) => <Float64List>[]);
     var maxSamples = 0;
 
@@ -549,7 +526,6 @@ class FftProcessor {
       final bytes = bandAudioBytes[fileIdx];
       final data = ByteData.sublistView(bytes);
 
-      // Find data chunk
       int dataOffset = 12;
       while (dataOffset + 8 < bytes.length) {
         final tag =
@@ -566,7 +542,6 @@ class FftProcessor {
           (bytes.length - dataOffset) ~/ (numChannels * (bitsPerSample ~/ 8));
       maxSamples = max(maxSamples, numSamples);
 
-      // Extract samples for each channel
       for (int ch = 0; ch < numChannels; ch++) {
         final channelSamples = Float64List(numSamples);
         for (int i = 0; i < numSamples; i++) {
@@ -590,7 +565,6 @@ class FftProcessor {
       }
     }
 
-    // Mix channels by summing samples
     final mergedChannels =
         List.generate(numChannels, (_) => Float64List(maxSamples));
     for (int ch = 0; ch < numChannels; ch++) {
@@ -601,19 +575,17 @@ class FftProcessor {
             sum += channelSamples[i];
           }
         }
-        // Normalize by averaging to prevent clipping
         mergedChannels[ch][i] = sum / bandAudioBytes.length;
       }
     }
 
-    // Encode back to WAV and return bytes
     final wavBytes = encodeWav(mergedChannels, sampleRate);
     onProgress(1.0);
     return wavBytes;
   }
 
-  /// Merge multiple WAV files (or bytes) with specified start offsets (in samples)
-  /// Native path version
+  // Merge multiple WAV files (or bytes) with specified start offsets (in samples)
+  // Native path version
   static Future<String> mergeFilesWithOffsets({
     required List<String> filePaths,
     required List<int> offsetsInSamples,
@@ -624,14 +596,12 @@ class FftProcessor {
           'filePaths and offsets must be non-empty and same length');
     }
 
-    // Read first file to get audio params
     final firstBytes = await File(filePaths[0]).readAsBytes();
     final firstData = ByteData.sublistView(firstBytes);
     final numChannels = firstData.getUint16(22, Endian.little);
     final sampleRate = firstData.getUint32(24, Endian.little);
     final bitsPerSample = firstData.getUint16(34, Endian.little);
 
-    // Parse all files and extract samples
     final channels = List.generate(numChannels, (_) => <Float64List>[]);
     var maxSamples = 0;
 
