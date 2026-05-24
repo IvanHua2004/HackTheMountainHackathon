@@ -3,7 +3,6 @@ import 'dart:typed_data';
 import 'dart:io';
 import 'package:path_provider/path_provider.dart';
 import '../models/frequency_band.dart';
-import 'package:flutter/material.dart';
 
 class FftProcessor {
   // In-place Cooley-Tukey FFT (radix-2, DIT)
@@ -57,12 +56,6 @@ class FftProcessor {
       re[i] /= n;
       im[i] = -im[i] / n;
     }
-  }
-
-  static int _nextPow2(int n) {
-    int p = 1;
-    while (p < n) p <<= 1;
-    return p;
   }
 
   // Hann window
@@ -430,5 +423,184 @@ class FftProcessor {
       bands: bands,
       onProgress: onProgress,
     );
+  }
+
+  /// Merge multiple band WAV files into a single WAV file
+  static Future<String> mergeBands({
+    required List<String> bandFilePaths,
+    required void Function(double progress) onProgress,
+  }) async {
+    if (bandFilePaths.isEmpty) {
+      throw ArgumentError('At least one band file is required');
+    }
+
+    // Read first file to get audio parameters
+    final firstFile = File(bandFilePaths[0]);
+    final firstBytes = await firstFile.readAsBytes();
+    final firstData = ByteData.sublistView(firstBytes);
+
+    final numChannels = firstData.getUint16(22, Endian.little);
+    final sampleRate = firstData.getUint32(24, Endian.little);
+    final bitsPerSample = firstData.getUint16(34, Endian.little);
+
+    // Parse all files and extract samples
+    final channels = List.generate(numChannels, (_) => <Float64List>[]);
+    var maxSamples = 0;
+
+    for (int fileIdx = 0; fileIdx < bandFilePaths.length; fileIdx++) {
+      onProgress(fileIdx / bandFilePaths.length);
+
+      final file = File(bandFilePaths[fileIdx]);
+      final bytes = await file.readAsBytes();
+      final data = ByteData.sublistView(bytes);
+
+      // Find data chunk
+      int dataOffset = 12;
+      while (dataOffset + 8 < bytes.length) {
+        final tag = String.fromCharCodes(bytes.sublist(dataOffset, dataOffset + 4));
+        final chunkSize = data.getUint32(dataOffset + 4, Endian.little);
+        if (tag == 'data') {
+          dataOffset += 8;
+          break;
+        }
+        dataOffset += 8 + chunkSize;
+      }
+
+      final numSamples = (bytes.length - dataOffset) ~/ (numChannels * (bitsPerSample ~/ 8));
+      maxSamples = max(maxSamples, numSamples);
+
+      // Extract samples for each channel
+      for (int ch = 0; ch < numChannels; ch++) {
+        final channelSamples = Float64List(numSamples);
+        for (int i = 0; i < numSamples; i++) {
+          final bytePos = dataOffset + (i * numChannels + ch) * (bitsPerSample ~/ 8);
+          double sample;
+          if (bitsPerSample == 16) {
+            sample = data.getInt16(bytePos, Endian.little) / 32768.0;
+          } else if (bitsPerSample == 24) {
+            int raw = data.getUint8(bytePos) |
+                (data.getUint8(bytePos + 1) << 8) |
+                (data.getUint8(bytePos + 2) << 16);
+            if (raw >= 0x800000) raw -= 0x1000000;
+            sample = raw / 8388608.0;
+          } else {
+            sample = (data.getUint8(bytePos) - 128) / 128.0;
+          }
+          channelSamples[i] = sample;
+        }
+        channels[ch].add(channelSamples);
+      }
+    }
+
+    // Mix channels by summing samples
+    final mergedChannels = List.generate(numChannels, (_) => Float64List(maxSamples));
+    for (int ch = 0; ch < numChannels; ch++) {
+      for (int i = 0; i < maxSamples; i++) {
+        double sum = 0.0;
+        for (final channelSamples in channels[ch]) {
+          if (i < channelSamples.length) {
+            sum += channelSamples[i];
+          }
+        }
+        // Normalize by averaging to prevent clipping
+        mergedChannels[ch][i] = sum / bandFilePaths.length;
+      }
+    }
+
+    // Encode back to WAV
+    final wavBytes = encodeWav(mergedChannels, sampleRate);
+
+    // Save to temporary file
+    final tempDir = await getTemporaryDirectory();
+    final outPath = '${tempDir.path}/merged_audio.wav';
+    await File(outPath).writeAsBytes(wavBytes);
+
+    onProgress(1.0);
+    return outPath;
+  }
+
+  /// Merge multiple band WAV bytes into a single WAV bytes
+  static Future<Uint8List> mergeBandsFromBytes({
+    required List<Uint8List> bandAudioBytes,
+    required void Function(double progress) onProgress,
+  }) async {
+    if (bandAudioBytes.isEmpty) {
+      throw ArgumentError('At least one band audio is required');
+    }
+
+    // Read first bytes to get audio parameters
+    final firstData = ByteData.sublistView(bandAudioBytes[0]);
+
+    final numChannels = firstData.getUint16(22, Endian.little);
+    final sampleRate = firstData.getUint32(24, Endian.little);
+    final bitsPerSample = firstData.getUint16(34, Endian.little);
+
+    // Parse all bytes and extract samples
+    final channels = List.generate(numChannels, (_) => <Float64List>[]);
+    var maxSamples = 0;
+
+    for (int fileIdx = 0; fileIdx < bandAudioBytes.length; fileIdx++) {
+      onProgress(fileIdx / bandAudioBytes.length);
+
+      final bytes = bandAudioBytes[fileIdx];
+      final data = ByteData.sublistView(bytes);
+
+      // Find data chunk
+      int dataOffset = 12;
+      while (dataOffset + 8 < bytes.length) {
+        final tag = String.fromCharCodes(bytes.sublist(dataOffset, dataOffset + 4));
+        final chunkSize = data.getUint32(dataOffset + 4, Endian.little);
+        if (tag == 'data') {
+          dataOffset += 8;
+          break;
+        }
+        dataOffset += 8 + chunkSize;
+      }
+
+      final numSamples = (bytes.length - dataOffset) ~/ (numChannels * (bitsPerSample ~/ 8));
+      maxSamples = max(maxSamples, numSamples);
+
+      // Extract samples for each channel
+      for (int ch = 0; ch < numChannels; ch++) {
+        final channelSamples = Float64List(numSamples);
+        for (int i = 0; i < numSamples; i++) {
+          final bytePos = dataOffset + (i * numChannels + ch) * (bitsPerSample ~/ 8);
+          double sample;
+          if (bitsPerSample == 16) {
+            sample = data.getInt16(bytePos, Endian.little) / 32768.0;
+          } else if (bitsPerSample == 24) {
+            int raw = data.getUint8(bytePos) |
+                (data.getUint8(bytePos + 1) << 8) |
+                (data.getUint8(bytePos + 2) << 16);
+            if (raw >= 0x800000) raw -= 0x1000000;
+            sample = raw / 8388608.0;
+          } else {
+            sample = (data.getUint8(bytePos) - 128) / 128.0;
+          }
+          channelSamples[i] = sample;
+        }
+        channels[ch].add(channelSamples);
+      }
+    }
+
+    // Mix channels by summing samples
+    final mergedChannels = List.generate(numChannels, (_) => Float64List(maxSamples));
+    for (int ch = 0; ch < numChannels; ch++) {
+      for (int i = 0; i < maxSamples; i++) {
+        double sum = 0.0;
+        for (final channelSamples in channels[ch]) {
+          if (i < channelSamples.length) {
+            sum += channelSamples[i];
+          }
+        }
+        // Normalize by averaging to prevent clipping
+        mergedChannels[ch][i] = sum / bandAudioBytes.length;
+      }
+    }
+
+    // Encode back to WAV and return bytes
+    final wavBytes = encodeWav(mergedChannels, sampleRate);
+    onProgress(1.0);
+    return wavBytes;
   }
 }

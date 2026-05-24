@@ -1,13 +1,11 @@
 import 'dart:io';
 import 'dart:math';
-import 'dart:typed_data';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:file_picker/file_picker.dart';
 import '../models/frequency_band.dart';
 import '../services/fft_processor.dart';
 import '../widgets/band_card.dart';
-import '../widgets/result_tile.dart';
 import '../widgets/spectrum_painter.dart';
 
 // Web only: dart:html for browser download
@@ -36,6 +34,12 @@ class _HomeScreenState extends State<HomeScreen> {
 
   List<MapEntry<FrequencyBand, String>> _results = [];
   List<MapEntry<FrequencyBand, Uint8List>>? _resultsWeb;
+  
+  // For merging selected bands
+  final Set<String> _selectedBandsToMerge = {};
+  String? _mergedFilePath;
+  Uint8List? _mergedFileBytes;
+  bool _merging = false;
 
   String? _error;
 
@@ -292,6 +296,10 @@ class _HomeScreenState extends State<HomeScreen> {
               if (_results.isNotEmpty || _resultsWeb != null) ...[
                 const SizedBox(height: 24),
                 _buildResults(),
+              ],
+              if (_selectedBandsToMerge.isNotEmpty && (_results.isNotEmpty || _resultsWeb != null)) ...[
+                const SizedBox(height: 24),
+                _buildMergeSection(),
               ],
               const SizedBox(height: 32),
               _buildFooter(),
@@ -631,7 +639,7 @@ class _HomeScreenState extends State<HomeScreen> {
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         const Text(
-          'DOWNLOAD SEPARATED BANDS',
+          'SELECT & DOWNLOAD BANDS',
           style: TextStyle(
             fontSize: 11,
             letterSpacing: 1.0,
@@ -644,25 +652,157 @@ class _HomeScreenState extends State<HomeScreen> {
           ..._resultsWeb!
               .map((entry) => _buildWebResultTile(entry.key, entry.value))
         else
-          ..._results.map((entry) => ResultTile(
-                band: entry.key,
-                filePath: entry.value,
-              )),
+          ..._results.map((entry) => _buildNativeResultTile(entry.key, entry.value)),
       ],
     );
   }
 
-  Widget _buildWebResultTile(FrequencyBand band, Uint8List wavBytes) {
+  Widget _buildNativeResultTile(FrequencyBand band, String filePath) {
+    final isSelected = _selectedBandsToMerge.contains(band.id);
     return Container(
       margin: const EdgeInsets.only(bottom: 10),
       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
       decoration: BoxDecoration(
-        color: const Color(0xFF12121A),
-        border: Border.all(color: const Color(0xFF2A2A3A)),
+        color: isSelected ? const Color(0xFF1A1A26) : const Color(0xFF12121A),
+        border: Border.all(
+          color: isSelected ? const Color(0xFF7C6CFC) : const Color(0xFF2A2A3A),
+        ),
         borderRadius: BorderRadius.circular(12),
       ),
       child: Row(
         children: [
+          // Checkbox
+          GestureDetector(
+            onTap: () => setState(() {
+              if (isSelected) {
+                _selectedBandsToMerge.remove(band.id);
+              } else {
+                _selectedBandsToMerge.add(band.id);
+              }
+            }),
+            child: Container(
+              width: 20,
+              height: 20,
+              decoration: BoxDecoration(
+                color: isSelected ? const Color(0xFF7C6CFC) : Colors.transparent,
+                border: Border.all(
+                  color: isSelected
+                      ? const Color(0xFF7C6CFC)
+                      : const Color(0xFF2A2A3A),
+                ),
+                borderRadius: BorderRadius.circular(4),
+              ),
+              child: isSelected
+                  ? const Icon(Icons.check, size: 14, color: Colors.black87)
+                  : null,
+            ),
+          ),
+          const SizedBox(width: 12),
+          // Color dot
+          Container(
+            width: 10,
+            height: 10,
+            decoration: BoxDecoration(
+              color: band.color,
+              shape: BoxShape.circle,
+            ),
+          ),
+          const SizedBox(width: 12),
+          // Info
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  band.name,
+                  style: const TextStyle(
+                    fontSize: 14,
+                    fontWeight: FontWeight.w500,
+                    color: Colors.white,
+                  ),
+                ),
+                Text(
+                  band.range,
+                  style: const TextStyle(
+                    fontSize: 11,
+                    color: Color(0xFF6A6A8A),
+                    fontFamily: 'monospace',
+                  ),
+                ),
+              ],
+            ),
+          ),
+          // Download button
+          GestureDetector(
+            onTap: () => _downloadNativeAudio(filePath, band),
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+              decoration: BoxDecoration(
+                border: Border.all(color: const Color(0xFF2A2A3A)),
+                borderRadius: BorderRadius.circular(8),
+              ),
+              child: Row(
+                children: const [
+                  Icon(Icons.download, size: 14, color: Color(0xFFE8E8F0)),
+                  SizedBox(width: 5),
+                  Text(
+                    'Download',
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: Color(0xFFE8E8F0),
+                      fontFamily: 'monospace',
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildWebResultTile(FrequencyBand band, Uint8List wavBytes) {
+    final isSelected = _selectedBandsToMerge.contains(band.id);
+    return Container(
+      margin: const EdgeInsets.only(bottom: 10),
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+      decoration: BoxDecoration(
+        color: isSelected ? const Color(0xFF1A1A26) : const Color(0xFF12121A),
+        border: Border.all(
+          color: isSelected ? const Color(0xFF7C6CFC) : const Color(0xFF2A2A3A),
+        ),
+        borderRadius: BorderRadius.circular(12),
+      ),
+      child: Row(
+        children: [
+          // Checkbox
+          GestureDetector(
+            onTap: () => setState(() {
+              if (isSelected) {
+                _selectedBandsToMerge.remove(band.id);
+              } else {
+                _selectedBandsToMerge.add(band.id);
+              }
+            }),
+            child: Container(
+              width: 20,
+              height: 20,
+              decoration: BoxDecoration(
+                color: isSelected ? const Color(0xFF7C6CFC) : Colors.transparent,
+                border: Border.all(
+                  color: isSelected
+                      ? const Color(0xFF7C6CFC)
+                      : const Color(0xFF2A2A3A),
+                ),
+                borderRadius: BorderRadius.circular(4),
+              ),
+              child: isSelected
+                  ? const Icon(Icons.check, size: 14, color: Colors.black87)
+                  : null,
+            ),
+          ),
+          const SizedBox(width: 12),
           // Color dot
           Container(
             width: 10,
@@ -736,7 +876,7 @@ class _HomeScreenState extends State<HomeScreen> {
       // Create download URL
       final url = html.Url.createObjectUrlFromBlob(blob);
       // Create anchor element and trigger download
-      final anchor = html.AnchorElement(href: url)
+      html.AnchorElement(href: url)
         ..setAttribute('download', 'band_${band.id}.wav')
         ..click();
       // Clean up
@@ -752,6 +892,278 @@ class _HomeScreenState extends State<HomeScreen> {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text('Download error: $e'),
+          duration: const Duration(seconds: 2),
+        ),
+      );
+    }
+  }
+
+  void _downloadNativeAudio(String filePath, FrequencyBand band) {
+    if (kIsWeb) return;
+    try {
+      if (Platform.isWindows || Platform.isMacOS) {
+        // On desktop, just show file path in snackbar
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('Audio saved at: $filePath'),
+            duration: const Duration(seconds: 3),
+          ),
+        );
+      }
+    } catch (e) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('Error: $e'),
+          duration: const Duration(seconds: 2),
+        ),
+      );
+    }
+  }
+
+  Future<void> _mergeBands() async {
+    if (_selectedBandsToMerge.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Select at least one band to merge'),
+          duration: Duration(seconds: 2),
+        ),
+      );
+      return;
+    }
+
+    setState(() {
+      _merging = true;
+      _mergedFilePath = null;
+      _mergedFileBytes = null;
+    });
+
+    try {
+      if (kIsWeb && _resultsWeb != null) {
+        // Web path: merge bytes
+        final selectedResults = _resultsWeb!
+            .where((entry) => _selectedBandsToMerge.contains(entry.key.id))
+            .toList();
+
+        final mergedBytes = await FftProcessor.mergeBandsFromBytes(
+          bandAudioBytes: selectedResults.map((e) => e.value).toList(),
+          onProgress: (progress) {
+            setState(() {
+              _progress = progress;
+              _progressLabel = 'Merging bands…';
+            });
+          },
+        );
+
+        setState(() {
+          _mergedFileBytes = mergedBytes;
+          _merging = false;
+        });
+      } else if (_results.isNotEmpty) {
+        // Native path: merge files
+        final selectedResults = _results
+            .where((entry) => _selectedBandsToMerge.contains(entry.key.id))
+            .toList();
+
+        final mergedPath = await FftProcessor.mergeBands(
+          bandFilePaths: selectedResults.map((e) => e.value).toList(),
+          onProgress: (progress) {
+            setState(() {
+              _progress = progress;
+              _progressLabel = 'Merging bands…';
+            });
+          },
+        );
+
+        setState(() {
+          _mergedFilePath = mergedPath;
+          _merging = false;
+        });
+      }
+    } catch (e) {
+      setState(() {
+        _merging = false;
+        _error = 'Merge failed: $e';
+      });
+    }
+  }
+
+  Widget _buildMergeSection() {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const Text(
+          'MERGE SELECTED BANDS',
+          style: TextStyle(
+            fontSize: 11,
+            letterSpacing: 1.0,
+            color: Color(0xFF6A6A8A),
+            fontFamily: 'monospace',
+          ),
+        ),
+        const SizedBox(height: 8),
+        Text(
+          '${_selectedBandsToMerge.length} band${_selectedBandsToMerge.length == 1 ? '' : 's'} selected',
+          style: const TextStyle(
+            fontSize: 12,
+            color: Color(0xFF7C6CFC),
+            fontFamily: 'monospace',
+          ),
+        ),
+        const SizedBox(height: 12),
+        Row(
+          children: [
+            Expanded(
+              child: ElevatedButton.icon(
+                onPressed: _merging ? null : _mergeBands,
+                icon: const Icon(Icons.merge, size: 18),
+                label: const Text(
+                  'Merge & Create Audio',
+                  style: TextStyle(
+                    fontFamily: 'monospace',
+                    fontWeight: FontWeight.bold,
+                  ),
+                ),
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: const Color(0xFF3CF4B0),
+                  foregroundColor: Colors.black87,
+                  disabledBackgroundColor: const Color(0xFF3CF4B0).withAlpha(76),
+                  padding: const EdgeInsets.symmetric(vertical: 14),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
+        if (_merging) ...[
+          const SizedBox(height: 12),
+          ClipRRect(
+            borderRadius: BorderRadius.circular(99),
+            child: LinearProgressIndicator(
+              value: _progress,
+              backgroundColor: const Color(0xFF1A1A26),
+              valueColor: const AlwaysStoppedAnimation<Color>(Color(0xFF3CF4B0)),
+              minHeight: 6,
+            ),
+          ),
+        ],
+        if (_mergedFilePath != null || _mergedFileBytes != null) ...[
+          const SizedBox(height: 16),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+            decoration: BoxDecoration(
+              color: const Color(0xFF12121A),
+              border: Border.all(color: const Color(0xFF3CF4B0)),
+              borderRadius: BorderRadius.circular(12),
+            ),
+            child: Row(
+              children: [
+                const Icon(Icons.check_circle, size: 24, color: Color(0xFF3CF4B0)),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: const Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        'Merged Audio',
+                        style: TextStyle(
+                          fontSize: 14,
+                          fontWeight: FontWeight.w500,
+                          color: Colors.white,
+                        ),
+                      ),
+                      Text(
+                        'Your merged audio is ready',
+                        style: TextStyle(
+                          fontSize: 11,
+                          color: Color(0xFF6A6A8A),
+                          fontFamily: 'monospace',
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                GestureDetector(
+                  onTap: () {
+                    if (_mergedFileBytes != null) {
+                      _downloadMergedWeb();
+                    } else if (_mergedFilePath != null) {
+                      _downloadMergedNative();
+                    }
+                  },
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFF3CF4B0),
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                    child: Row(
+                      children: const [
+                        Icon(Icons.download, size: 14, color: Colors.black87),
+                        SizedBox(width: 5),
+                        Text(
+                          'Download',
+                          style: TextStyle(
+                            fontSize: 12,
+                            color: Colors.black87,
+                            fontFamily: 'monospace',
+                            fontWeight: FontWeight.bold,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ],
+    );
+  }
+
+  void _downloadMergedWeb() {
+    if (_mergedFileBytes == null || !kIsWeb) return;
+
+    try {
+      final blob = html.Blob([_mergedFileBytes!], 'audio/wav');
+      final url = html.Url.createObjectUrlFromBlob(blob);
+      html.AnchorElement(href: url)
+        ..setAttribute('download', 'merged_audio.wav')
+        ..click();
+      html.Url.revokeObjectUrl(url);
+
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Downloaded: merged_audio.wav'),
+          duration: Duration(seconds: 2),
+        ),
+      );
+    } catch (e) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('Download error: $e'),
+          duration: const Duration(seconds: 2),
+        ),
+      );
+    }
+  }
+
+  void _downloadMergedNative() {
+    if (_mergedFilePath == null || kIsWeb) return;
+
+    try {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('Merged audio saved at: $_mergedFilePath'),
+          duration: const Duration(seconds: 3),
+        ),
+      );
+    } catch (e) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('Error: $e'),
           duration: const Duration(seconds: 2),
         ),
       );
