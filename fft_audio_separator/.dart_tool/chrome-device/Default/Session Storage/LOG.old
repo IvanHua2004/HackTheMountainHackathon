@@ -1,2 +1,8 @@
-2026/05/23-20:08:07.547 f4 Creating DB C:\Users\Victor\AppData\Local\Temp\flutter_tools.e0847f43\flutter_tools_chrome_device.7d233fdc\Default\Session Storage since it was missing.
-2026/05/23-20:08:07.574 f4 Reusing MANIFEST C:\Users\Victor\AppData\Local\Temp\flutter_tools.e0847f43\flutter_tools_chrome_device.7d233fdc\Default\Session Storage/MANIFEST-000001
+2026/05/23-21:41:06.279 3c90 Reusing MANIFEST C:\Users\Victor\AppData\Local\Temp\flutter_tools.5e34a068\flutter_tools_chrome_device.8ab1184b\Default\Session Storage/MANIFEST-000001
+2026/05/23-21:41:06.283 3c90 Recovering log #10
+2026/05/23-21:41:06.307 3c90 Reusing old log C:\Users\Victor\AppData\Local\Temp\flutter_tools.5e34a068\flutter_tools_chrome_device.8ab1184b\Default\Session Storage/000010.log 
+2026/05/23-21:41:06.313 3c90 Delete type=0 #3
+2026/05/23-21:41:06.314 3c90 Delete type=0 #4
+2026/05/23-21:41:06.314 3c90 Delete type=0 #7
+2026/05/23-21:41:06.314 3c90 Delete type=2 #8
+2026/05/23-21:41:06.314 3c90 Delete type=2 #11
